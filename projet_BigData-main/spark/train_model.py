@@ -1,0 +1,938 @@
+import re
+import unicodedata
+import os
+import shutil
+import datetime
+
+# ── NLP ──────────────────────────────────────────────────────
+STOP_EN = {
+    "i", "me", "my", "myself", "we", "our", "ours", "ourselves", "you",
+    "your", "yours", "yourself", "yourselves", "he", "him", "his", "himself",
+    "she", "her", "hers", "herself", "it", "its", "itself", "they", "them",
+    "their", "theirs", "themselves", "what", "which", "who", "whom", "this",
+    "that", "these", "those", "am", "is", "are", "was", "were", "be", "been",
+    "being", "have", "has", "had", "having", "do", "does", "did", "doing",
+    "a", "an", "the", "and", "but", "if", "or", "because", "as", "until",
+    "while", "of", "at", "by", "for", "with", "about", "against", "between",
+    "into", "through", "during", "before", "after", "above", "below", "to",
+    "from", "up", "down", "in", "out", "on", "off", "over", "under", "again",
+    "further", "then", "once", "here", "there", "when", "where", "why", "how",
+    "all", "both", "each", "few", "more", "most", "other", "some", "such",
+    "only", "own", "same", "so", "than", "too", "very", "s", "t", "just",
+    "will", "should", "now", "d", "ll", "m", "o", "re", "ve", "y",
+    "ain", "ma", "shan", "could", "would", "might", "must", "shall",
+    "also", "get", "got", "like", "even", "made", "make", "said", "say",
+    "well", "back", "still", "way", "take", "come", "go", "see", "know",
+    "look", "think", "want", "use", "find", "give", "tell", "ask", "seem",
+    "feel", "try", "leave", "call", "keep", "let", "begin", "show", "hear",
+    "play", "run", "move", "live", "believe", "hold", "bring", "happen",
+    "write", "provide", "sit", "stand", "lose", "pay", "meet", "include",
+    "continue", "set", "learn", "change", "lead", "understand", "watch",
+    "follow", "stop", "create", "speak", "read", "spend", "grow", "open",
+    "walk", "win", "offer", "remember", "love", "consider", "appear",
+    "buy", "wait", "serve", "die", "send", "expect", "build", "stay",
+    "fall", "cut", "reach", "kill", "remain", "suggest", "raise", "pass",
+    "sell", "require", "report", "decide", "pull", "break", "close", "turn"
+}
+
+try:
+    from nltk.stem import WordNetLemmatizer
+    lemmatizer = WordNetLemmatizer()
+    lemmatizer.lemmatize("running", pos="v")
+    print("✅ WordNetLemmatizer chargé.")
+except Exception:
+    class DummyLemmatizer:
+        def lemmatize(self, w, pos="n"):
+            return w
+    lemmatizer = DummyLemmatizer()
+    print("⚠️  WordNet absent — lemmatisation désactivée (fallback).")
+
+# ── PySpark ───────────────────────────────────────────────────
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.functions import col, when, udf, coalesce, array, concat
+from pyspark.sql.types import StringType, DoubleType, ArrayType
+from pyspark.storagelevel import StorageLevel
+
+from pyspark.ml import Pipeline, PipelineModel
+from pyspark.ml.feature import (
+    RegexTokenizer, StopWordsRemover,
+    HashingTF, IDF, VectorAssembler, StandardScaler,
+    NGram                          # ✅ NOUVEAU : bigrams
+)
+from pyspark.ml.classification import (
+    LogisticRegression, NaiveBayes
+)
+from pyspark.ml.evaluation import MulticlassClassificationEvaluator
+
+from pymongo import MongoClient
+import numpy as np
+
+print("✅ Imports chargés avec succès.")
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BALANCING_STRATEGY = os.getenv("BALANCING_STRATEGY", "undersample").strip().lower()
+
+TRAIN_RATIO = float(os.getenv("TRAIN_RATIO", "0.80"))
+VAL_RATIO   = float(os.getenv("VAL_RATIO",   "0.10"))
+TEST_RATIO  = float(os.getenv("TEST_RATIO",  "0.10"))
+MAX_THRESHOLD_OPT_ROWS = int(os.getenv("MAX_THRESHOLD_OPT_ROWS", "12000"))
+
+# ✅ AMELIORATION 1 : numFeatures beaucoup plus grand
+#    Avant : 600 pour texte, 200 pour summary → trop compressé pour 392k docs
+#    Après : 50000 + 10000 → le modèle "voit" beaucoup plus de vocabulaire
+NUM_FEATURES_TEXT    = int(os.getenv("NUM_FEATURES_TEXT",    "50000"))
+NUM_FEATURES_SUMMARY = int(os.getenv("NUM_FEATURES_SUMMARY", "10000"))
+
+
+# ============================================================
+# FONCTIONS UTILITAIRES
+# ============================================================
+
+def _normalize_split_ratios(train_ratio, val_ratio, test_ratio):
+    total = train_ratio + val_ratio + test_ratio
+    if total <= 0:
+        return 0.80, 0.10, 0.10
+    return train_ratio / total, val_ratio / total, test_ratio / total
+
+
+def stratified_train_val_test_split(df, label_col="label", seed=42):
+    tr, vr, ter = _normalize_split_ratios(TRAIN_RATIO, VAL_RATIO, TEST_RATIO)
+    labels = [float(r[label_col]) for r in df.select(label_col).distinct().collect()]
+    train_parts, val_parts, test_parts = [], [], []
+
+    for idx, label in enumerate(sorted(labels)):
+        subset = df.filter(col(label_col) == label)
+        part_seed = seed + (idx * 997)
+        part_train, part_val, part_test = subset.randomSplit([tr, vr, ter], seed=part_seed)
+        train_parts.append(part_train)
+        val_parts.append(part_val)
+        test_parts.append(part_test)
+
+    def _union_all(parts):
+        out = parts[0]
+        for part in parts[1:]:
+            out = out.unionByName(part)
+        return out
+
+    return _union_all(train_parts), _union_all(val_parts), _union_all(test_parts)
+
+
+def build_under_sampled_train_df(train_df, label_col="label", seed=42):
+    class_counts = {
+        float(row[label_col]): int(row["count"])
+        for row in train_df.groupBy(label_col).count().collect()
+    }
+    if not class_counts:
+        return train_df
+
+    target_count = min(class_counts.values())
+    fractions = {
+        label: min(1.0, target_count / count) if count > 0 else 0.0
+        for label, count in class_counts.items()
+    }
+
+    print("\n📉 SOUS-ECHANTILLONNAGE PAR CLASSE (train):")
+    for label in sorted(class_counts):
+        print(f"   label={int(label)} | count={class_counts[label]:,} | fraction={fractions[label]:.4f}")
+
+    sampled_df = train_df.sampleBy(label_col, fractions=fractions, seed=seed)
+    sampled_df.cache()
+
+    print("✅ Répartition après sous-échantillonnage :")
+    for row in sampled_df.groupBy(label_col).count().orderBy(label_col).collect():
+        print(f"   label={int(float(row[label_col]))} | count={int(row['count']):,}")
+
+    return sampled_df
+
+
+def build_over_sampled_train_df(train_df, label_col="label", seed=42):
+    class_counts = {
+        float(row[label_col]): int(row["count"])
+        for row in train_df.groupBy(label_col).count().collect()
+    }
+    if not class_counts:
+        return train_df
+
+    target_count = max(class_counts.values())
+    print("\n📈 SUR-ECHANTILLONNAGE PAR CLASSE (train):")
+
+    sampled_parts = []
+    for label in sorted(class_counts):
+        count = class_counts[label]
+        if count <= 0:
+            continue
+        cls_df = train_df.filter(col(label_col) == float(label))
+        if count < target_count:
+            ratio = target_count / count
+            sampled = cls_df.sample(withReplacement=True, fraction=ratio, seed=seed).limit(target_count)
+            print(f"   label={int(label)} | count={count:,} | ratio={ratio:.4f} (withReplacement)")
+        else:
+            sampled = cls_df
+            print(f"   label={int(label)} | count={count:,} | ratio=1.0000")
+        sampled_parts.append(sampled)
+
+    balanced_df = sampled_parts[0]
+    for part in sampled_parts[1:]:
+        balanced_df = balanced_df.unionByName(part)
+    balanced_df.cache()
+
+    print("✅ Répartition après sur-échantillonnage :")
+    for row in balanced_df.groupBy(label_col).count().orderBy(label_col).collect():
+        print(f"   label={int(float(row[label_col]))} | count={int(row['count']):,}")
+
+    return balanced_df
+
+
+def clean_numeric_columns(df):
+    return (
+        df.withColumn(
+            "HelpfulnessNumerator",
+            when(col("HelpfulnessNumerator").isNull(), 0)
+            .when(col("HelpfulnessNumerator") < 0, 0)
+            .otherwise(col("HelpfulnessNumerator")).cast("double")
+        )
+        .withColumn(
+            "HelpfulnessDenominator",
+            when(col("HelpfulnessDenominator").isNull(), 0)
+            .when(col("HelpfulnessDenominator") < 0, 0)
+            .otherwise(col("HelpfulnessDenominator")).cast("double")
+        )
+        .withColumn(
+            "helpfulness_ratio",
+            when(col("HelpfulnessDenominator") == 0, 0.0)
+            .otherwise(col("HelpfulnessNumerator") / col("HelpfulnessDenominator"))
+        )
+        .withColumn(
+            "helpfulness_ratio",
+            when(col("helpfulness_ratio") > 1.0, 1.0)
+            .when(col("helpfulness_ratio") < 0.0, 0.0)
+            .otherwise(col("helpfulness_ratio")).cast("double")
+        )
+    )
+
+
+def optimize_decision_thresholds(val_preds_df):
+    print("\n🎯 OPTIMISATION DES DECISION THRESHOLDS (validation):")
+
+    small_df = build_threshold_optimization_sample(
+        val_preds_df, label_col="label", max_rows=MAX_THRESHOLD_OPT_ROWS, seed=42
+    )
+    rows = small_df.select("label", "probability").collect()
+    if not rows:
+        print("   ⚠️ Validation vide, thresholds par défaut utilisés.")
+        return {0: 1.0, 1: 1.0, 2: 1.0}
+
+    y_true = np.array([int(float(r["label"])) for r in rows], dtype=np.int32)
+    probs  = np.array([list(r["probability"]) for r in rows], dtype=np.float64)
+
+    search_grid = [0.30, 0.50, 0.70, 0.90, 1.10]
+    eps = 1e-9
+    best_thresholds = {0: 1.0, 1: 1.0, 2: 1.0}
+    best_macro_f1   = -1.0
+
+    def _macro_f1_numpy(y, yhat):
+        f1_vals = []
+        for c in (0, 1, 2):
+            tp = np.sum((y == c) & (yhat == c))
+            fp = np.sum((y != c) & (yhat == c))
+            fn = np.sum((y == c) & (yhat != c))
+            prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            rec  = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            f1   = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+            f1_vals.append(f1)
+        return float(sum(f1_vals) / len(f1_vals))
+
+    for t0 in search_grid:
+        for t1 in search_grid:
+            for t2 in search_grid:
+                scaled  = probs / np.array([max(t0, eps), max(t1, eps), max(t2, eps)])
+                y_pred  = np.argmax(scaled, axis=1)
+                macro_f1 = _macro_f1_numpy(y_true, y_pred)
+                if macro_f1 > best_macro_f1:
+                    best_macro_f1   = macro_f1
+                    best_thresholds = {0: float(t0), 1: float(t1), 2: float(t2)}
+
+    print(f"   Best thresholds => class0={best_thresholds[0]:.2f}, class1={best_thresholds[1]:.2f}, class2={best_thresholds[2]:.2f}")
+    print(f"   Best validation macro-F1 (grid): {best_macro_f1:.4f}")
+    return best_thresholds
+
+
+def build_threshold_optimization_sample(pred_df, label_col="label", max_rows=12000, seed=42):
+    class_counts = {
+        float(row[label_col]): int(row["count"])
+        for row in pred_df.groupBy(label_col).count().collect()
+    }
+    total = sum(class_counts.values())
+    if total <= 0 or total <= max_rows:
+        return pred_df
+
+    fraction  = max_rows / float(total)
+    fractions = {label: min(1.0, fraction) for label in class_counts}
+    sampled   = pred_df.sampleBy(label_col, fractions=fractions, seed=seed)
+    print(f"   ⚙️ Threshold optimization sampling: {max_rows:,}/{total:,} (~{fraction:.2%})")
+    return sampled
+
+
+def apply_thresholds_to_predictions(pred_df, thresholds, output_col="prediction_adj"):
+    safe_thresholds = {int(k): float(v) for k, v in thresholds.items()}
+
+    def _predict(probability):
+        if probability is None:
+            return None
+        probs = list(probability)
+        best_idx, best_score = 0, -1.0
+        for i, p in enumerate(probs):
+            score = float(p) / max(float(safe_thresholds.get(i, 1.0)), 1e-9)
+            if score > best_score:
+                best_score, best_idx = score, i
+        return float(best_idx)
+
+    threshold_udf = udf(_predict, DoubleType())
+    out_df = pred_df.withColumn(output_col, threshold_udf(col("probability")))
+    return out_df.withColumn(output_col, coalesce(col(output_col), col("prediction").cast("double")))
+
+
+def compute_multiclass_metrics_from_confusion(pred_df, labels=(0.0, 1.0, 2.0)):
+    cm_rows = pred_df.groupBy("label", "prediction_adj").count().collect()
+    cm = {(float(r["label"]), float(r["prediction_adj"])): int(r["count"]) for r in cm_rows}
+
+    per_class, f1_values, recalls = {}, [], []
+    for c in labels:
+        tp = cm.get((c, c), 0)
+        fp = sum(cm.get((o, c), 0) for o in labels if o != c)
+        fn = sum(cm.get((c, o), 0) for o in labels if o != c)
+        support   = tp + fn
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        recall    = tp / support   if support   > 0 else 0.0
+        f1        = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+        per_class[c] = {"precision": precision, "recall": recall, "f1": f1, "support": support}
+        f1_values.append(f1)
+        recalls.append(recall)
+
+    return {
+        "macro_f1":          sum(f1_values) / len(f1_values) if f1_values else 0.0,
+        "balanced_accuracy": sum(recalls)   / len(recalls)   if recalls   else 0.0,
+        "per_class":         per_class
+    }
+
+
+# ============================================================
+# NETTOYAGE TEXTE
+# ============================================================
+
+NEGATION_WORDS = {
+    'not', 'no', 'never', 'neither', 'nor', 'none',
+    "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent",
+    "cant", "cannot", "couldnt", "wont", "wouldnt", "shouldnt",
+    "havent", "hasnt", "hadnt", "mustnt", "mightn", "neednt",
+    'ain', 'aren', 'couldn', 'didn', 'doesn', 'hadn', 'hasn',
+    'haven', 'isn', 'mightn', 'mustn', 'needn', 'shan', 'shouldn',
+    'wasn', 'weren', 'won', 'wouldn'
+}
+CUSTOM_STOPWORDS = STOP_EN - NEGATION_WORDS
+
+
+def expand_contractions(text):
+    contractions = {
+        r"can\'t": "cannot",     r"won\'t":    "will not",
+        r"don\'t": "do not",     r"doesn\'t":  "does not",
+        r"didn\'t": "did not",   r"isn\'t":    "is not",
+        r"aren\'t": "are not",   r"wasn\'t":   "was not",
+        r"weren\'t": "were not", r"couldn\'t": "could not",
+        r"shouldn\'t": "should not", r"wouldn\'t": "would not",
+        r"haven\'t": "have not", r"hasn\'t":   "has not",
+        r"hadn\'t": "had not",   r"mustn\'t":  "must not",
+        r"mightn\'t": "might not", r"needn\'t": "need not",
+        r"\'re": " are", r"\'s": " is",   r"\'d": " would",
+        r"\'ll": " will", r"\'ve": " have", r"\'m": " am",
+        r"\'t":  " not",
+    }
+    for pat, rep in sorted(contractions.items(), key=lambda x: len(x[0]), reverse=True):
+        text = re.sub(pat, rep, text, flags=re.IGNORECASE)
+    return text
+
+
+def handle_negation(text):
+    tokens = text.split()
+    result, i = [], 0
+    neg_set = {'not', 'no', 'never', 'cannot', 'none'}
+    while i < len(tokens):
+        if tokens[i] in neg_set and i + 1 < len(tokens):
+            result.append(f"{tokens[i]}_{tokens[i+1]}")
+            i += 2
+        else:
+            result.append(tokens[i])
+            i += 1
+    return ' '.join(result)
+
+
+def clean_text_full(text):
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    text = unicodedata.normalize('NFC', text)
+    text = re.sub(
+        r'[\u0022\u0027\u0060\u00AB\u00BB'
+        r'\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F\u2039\u203A]', '', text
+    )
+    text = expand_contractions(text)
+    emoji_pat = re.compile(
+        '[' + u'\U0001F600-\U0001F64F' + u'\U0001F300-\U0001F5FF'
+        + u'\U0001F680-\U0001F6FF' + u'\U00002702-\U000027B0' + ']+', flags=re.UNICODE
+    )
+    text = emoji_pat.sub(' ', text)
+    text = text.encode('ascii', errors='ignore').decode('ascii')
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = re.sub(r'https?://\S+|www\.\S+', ' ', text)
+    text = text.lower()
+    text = re.sub(r'[^a-z\s]', ' ', text)
+    tokens = [lemmatizer.lemmatize(w) for w in text.split()
+              if w not in CUSTOM_STOPWORDS and len(w) > 1]
+    text = handle_negation(' '.join(tokens))
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+clean_text_udf = udf(clean_text_full, StringType())
+
+
+# ============================================================
+# 1. SESSION SPARK
+# ============================================================
+
+spark = SparkSession.builder \
+    .appName("AmazonReviews_SentimentAnalysis_Improved") \
+    .master("local[*]") \
+    .config("spark.driver.memory",          os.getenv("SPARK_DRIVER_MEMORY",     "6g")) \
+    .config("spark.executor.memory",        os.getenv("SPARK_EXECUTOR_MEMORY",   "4g")) \
+    .config("spark.sql.shuffle.partitions", os.getenv("SPARK_SHUFFLE_PARTITIONS","16")) \
+    .config("spark.sql.legacy.timeParserPolicy", "LEGACY") \
+    .getOrCreate()
+
+spark.sparkContext.setLogLevel("WARN")
+print("✅ Spark", spark.version, "démarré.")
+
+
+# ============================================================
+# 2. CHARGEMENT DES DONNÉES
+# ============================================================
+
+df = spark.read.csv("/data/Reviews.csv", header=True, inferSchema=True)
+df = df.select("Id", "ProductId", "UserId", "Score", "Summary", "Text", "Time",
+               "HelpfulnessNumerator", "HelpfulnessDenominator")
+df = df.dropna(subset=["Score", "Text", "Summary"])
+df = df.dropDuplicates(["Text"])
+
+print(f"✅ Données chargées : {df.count():,} lignes | {len(df.columns)} colonnes")
+
+
+# ============================================================
+# 3. LABELS + NETTOYAGE NUMÉRIQUE
+# ============================================================
+
+df = df.withColumn("label",
+    when(col("Score") < 3,   0.0)
+    .when(col("Score") == 3, 1.0)
+    .otherwise(2.0)
+)
+
+print("Distribution des classes :")
+df.groupBy("label").count().orderBy("label").show()
+
+df = clean_numeric_columns(df)
+print("✅ Colonnes numériques nettoyées.")
+
+
+# ============================================================
+# 4. NETTOYAGE TEXTE
+# ============================================================
+
+df = df.withColumn("clean_text",    clean_text_udf(col("Text")))
+df = df.withColumn("clean_summary", clean_text_udf(col("Summary")))
+df = df.filter(col("clean_text") != "")
+print(f"✅ Nettoyage terminé. Lignes après nettoyage : {df.count():,}")
+
+
+# ============================================================
+# 5. FEATURES NUMÉRIQUES
+# ============================================================
+
+df = df.withColumn("review_time",    col("Time").cast("timestamp"))
+df = df.withColumn("year",           F.year("review_time"))
+df = df.withColumn("month",          F.month("review_time"))
+df = df.withColumn("dayofweek",      F.dayofweek("review_time"))
+df = df.withColumn("text_length",    F.length(col("Text")))
+df = df.withColumn("summary_length", F.length(col("Summary")))
+df = df.withColumn("word_count",     F.size(F.split(col("Text"), " ")))
+
+# ✅ AMELIORATION 2 : features textuelles supplémentaires
+#    Ces features aident à distinguer NEUTRAL (souvent texte modéré)
+df = df.withColumn("exclamation_count",
+    F.length(col("Text")) - F.length(F.regexp_replace(col("Text"), r"!", "")))           # enthousiasme → POSITIVE
+df = df.withColumn("question_count",
+    F.length(col("Text")) - F.length(F.regexp_replace(col("Text"), r"\\?", "")))            # hésitation → NEUTRAL/NEGATIVE
+df = df.withColumn("upper_ratio",
+    F.length(F.regexp_replace(col("Text"), "[^A-Z]", "")) /
+    (F.length(col("Text")) + F.lit(1)))               # MAJUSCULES → sentiment fort
+
+df = df.fillna({
+    "helpfulness_ratio": 0.0, "year": 0, "month": 0, "dayofweek": 0,
+    "text_length": 0, "summary_length": 0, "word_count": 0,
+    "exclamation_count": 0, "question_count": 0, "upper_ratio": 0.0
+})
+
+for c in ["year", "month", "dayofweek", "text_length", "summary_length",
+          "word_count", "exclamation_count", "question_count", "upper_ratio"]:
+    df = df.withColumn(c, col(c).cast("double"))
+
+print("✅ Features numériques créées.")
+
+
+# ============================================================
+# 6. SPLIT STRATIFIÉ
+# ============================================================
+
+train_df, val_df, test_df = stratified_train_val_test_split(df, label_col="label", seed=42)
+train_df = train_df.persist(StorageLevel.MEMORY_AND_DISK)
+
+print(f"Train : {train_df.count():,} | Val : {val_df.count():,} | Test : {test_df.count():,}")
+
+raw_train_class_counts = {
+    float(row["label"]): int(row["count"])
+    for row in train_df.groupBy("label").count().collect()
+}
+
+
+# ============================================================
+# 7. PIPELINE TF-IDF + BIGRAMS
+# ============================================================
+
+# ── TEXTE (unigrams + bigrams) ────────────────────────────────
+tok_text   = RegexTokenizer(inputCol="clean_text",    outputCol="words_text",    pattern="\\W")
+sw_text    = StopWordsRemover(inputCol="words_text",  outputCol="filtered_text", stopWords=list(CUSTOM_STOPWORDS))
+
+# ✅ AMELIORATION 3 : Bigrams
+#    "not good" capturé comme un seul token au lieu de "not" + "good" séparés
+#    Cela améliore massivement la détection de NEGATIVE et NEUTRAL
+ngram_text = NGram(n=2, inputCol="filtered_text", outputCol="bigrams_text")
+
+# UDF pour concaténer unigrams + bigrams en une seule liste de tokens
+@udf(ArrayType(StringType()))
+def concat_tokens(unigrams, bigrams):
+    if unigrams is None: unigrams = []
+    if bigrams  is None: bigrams  = []
+    return list(unigrams) + list(bigrams)
+
+# HashingTF sur les tokens combinés (unigrams + bigrams)
+# ✅ AMELIORATION 1 : 50000 features au lieu de 600
+htf_text   = HashingTF(inputCol="combined_text", outputCol="raw_text", numFeatures=NUM_FEATURES_TEXT)
+idf_text   = IDF(inputCol="raw_text",            outputCol="feat_text", minDocFreq=3)
+
+# ── SUMMARY (unigrams + bigrams) ─────────────────────────────
+tok_sum    = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum",     pattern="\\W")
+sw_sum     = StopWordsRemover(inputCol="words_sum",   outputCol="filtered_sum",  stopWords=list(CUSTOM_STOPWORDS))
+ngram_sum  = NGram(n=2, inputCol="filtered_sum", outputCol="bigrams_sum")
+htf_sum    = HashingTF(inputCol="combined_sum",  outputCol="raw_sum",  numFeatures=NUM_FEATURES_SUMMARY)
+idf_sum    = IDF(inputCol="raw_sum",             outputCol="feat_sum", minDocFreq=2)
+
+# ── ASSEMBLAGE ────────────────────────────────────────────────
+assembler = VectorAssembler(
+    inputCols=[
+        "feat_text", "feat_sum",
+        "helpfulness_ratio",
+        "year", "month", "dayofweek",
+        "text_length", "summary_length", "word_count",
+        # ✅ AMELIORATION 2 : nouvelles features numériques
+        "exclamation_count", "question_count", "upper_ratio"
+    ],
+    outputCol="features",
+    handleInvalid="keep"
+)
+
+# Comme NGram n'est pas un stage Spark ML standard pour concat,
+# on utilise un pipeline avec une étape de transformation intermédiaire via withColumn
+# Solution : on fait la combinaison AVANT le pipeline via une UDF dans le DataFrame
+
+def build_token_prep_pipeline():
+    tok_text_model   = RegexTokenizer(inputCol="clean_text",    outputCol="words_text",    pattern="\\W")
+    sw_text_model    = StopWordsRemover(inputCol="words_text",  outputCol="filtered_text", stopWords=list(CUSTOM_STOPWORDS))
+    ngram_text_model = NGram(n=2, inputCol="filtered_text", outputCol="bigrams_text")
+
+    tok_sum_model    = RegexTokenizer(inputCol="clean_summary", outputCol="words_sum",     pattern="\\W")
+    sw_sum_model     = StopWordsRemover(inputCol="words_sum",   outputCol="filtered_sum",  stopWords=list(CUSTOM_STOPWORDS))
+    ngram_sum_model  = NGram(n=2, inputCol="filtered_sum",  outputCol="bigrams_sum")
+
+    return Pipeline(stages=[
+        tok_text_model, sw_text_model, ngram_text_model,
+        tok_sum_model,  sw_sum_model,  ngram_sum_model
+    ])
+
+
+def add_combined_tokens(df, prep_model):
+    """Ajoute les colonnes combined_text et combined_sum (unigrams + bigrams)."""
+    df = prep_model.transform(df)
+
+    # Combine unigrams + bigrams en une seule colonne
+    df = df.withColumn("combined_text", concat_tokens(col("filtered_text"), col("bigrams_text")))
+    df = df.withColumn("combined_sum",  concat_tokens(col("filtered_sum"),  col("bigrams_sum")))
+    return df
+
+
+print("⏳ Préparation des tokens (unigrams + bigrams)...")
+prep_pipeline = build_token_prep_pipeline()
+prep_model = prep_pipeline.fit(train_df)
+
+train_df = add_combined_tokens(train_df, prep_model)
+val_df   = add_combined_tokens(val_df, prep_model)
+test_df  = add_combined_tokens(test_df, prep_model)
+
+print("✅ Tokens combinés (unigrams + bigrams) créés.")
+
+# Pipeline TF-IDF final
+feat_pipeline = Pipeline(stages=[htf_text, idf_text, htf_sum, idf_sum, assembler])
+
+print("⏳ Ajustement du pipeline TF-IDF...")
+feat_model = feat_pipeline.fit(train_df)
+train_feat = feat_model.transform(train_df)
+val_feat   = feat_model.transform(val_df)
+test_feat  = feat_model.transform(test_df)
+print(f"✅ Pipeline TF-IDF terminé. Features : texte={NUM_FEATURES_TEXT:,} + summary={NUM_FEATURES_SUMMARY:,}")
+
+
+# ============================================================
+# 7.0. RÉÉQUILIBRAGE
+# ============================================================
+
+if BALANCING_STRATEGY == "undersample":
+    train_feat = build_under_sampled_train_df(train_feat)
+    print("✅ Sous-échantillonnage appliqué.")
+elif BALANCING_STRATEGY == "oversample":
+    train_feat = build_over_sampled_train_df(train_feat)
+    print("✅ Sur-échantillonnage appliqué.")
+elif BALANCING_STRATEGY == "none":
+    print("ℹ️  Aucun rééquilibrage (BALANCING_STRATEGY=none).")
+else:
+    print(f"⚠️  Stratégie inconnue: {BALANCING_STRATEGY}. Fallback -> undersample")
+    train_feat = build_under_sampled_train_df(train_feat)
+    BALANCING_STRATEGY = "undersample"
+
+
+# ============================================================
+# 7.1. STANDARDISATION
+# ============================================================
+
+scaler = StandardScaler(inputCol="features", outputCol="features_scaled", withMean=False, withStd=True)
+
+print("⏳ Standardisation des features...")
+scaler_model = scaler.fit(train_feat)
+train_feat = scaler_model.transform(train_feat).drop("features").withColumnRenamed("features_scaled", "features")
+val_feat   = scaler_model.transform(val_feat).drop("features").withColumnRenamed("features_scaled",   "features")
+test_feat  = scaler_model.transform(test_feat).drop("features").withColumnRenamed("features_scaled",  "features")
+train_feat = train_feat.persist(StorageLevel.MEMORY_AND_DISK)
+print("✅ Features standardisées.")
+
+
+# ============================================================
+# 8. POIDS DE CLASSES
+# ============================================================
+
+total_samples = sum(raw_train_class_counts.values())
+num_classes   = len(raw_train_class_counts)
+
+class_weights = {}
+for label, count in sorted(raw_train_class_counts.items()):
+    weight = total_samples / (num_classes * count)
+    class_weights[label] = weight
+    print(f"   Classe {int(label)}: count={count:,} → weight={weight:.4f}")
+
+print(f"\n📊 Poids des classes (total={total_samples:,}, classes={num_classes})")
+for label in sorted(class_weights):
+    print(f"   label={int(label)}: {class_weights[label]:.4f}")
+
+
+# ============================================================
+# 9. ENTRAÎNEMENT
+# ============================================================
+
+train_feat_weighted = train_feat.withColumn(
+    "weight",
+    when(col("label") == 0.0, class_weights[0.0])
+    .when(col("label") == 1.0, class_weights[1.0])
+    .otherwise(class_weights[2.0])
+)
+val_feat_weighted  = val_feat.withColumn("weight",
+    when(col("label") == 0.0, class_weights[0.0])
+    .when(col("label") == 1.0, class_weights[1.0])
+    .otherwise(class_weights[2.0]))
+test_feat_weighted = test_feat.withColumn("weight",
+    when(col("label") == 0.0, class_weights[0.0])
+    .when(col("label") == 1.0, class_weights[1.0])
+    .otherwise(class_weights[2.0]))
+
+train_feat_weighted = train_feat_weighted.persist(StorageLevel.MEMORY_AND_DISK)
+
+# ✅ AMELIORATION 4 : regParam légèrement augmenté pour éviter overfitting
+#    avec 60k features, un regParam trop petit risque l'overfitting
+lr_advanced = LogisticRegression(
+    featuresCol="features", labelCol="label", weightCol="weight",
+    maxIter=200,           # réduit car plus de features → convergence plus rapide
+    regParam=0.01,         # ✅ augmenté de 0.001 → 0.01 (meilleure généralisation)
+    elasticNetParam=0.0,
+    family="multinomial",
+    standardization=False  # déjà standardisé manuellement
+)
+
+# ✅ NaiveBayes : smoothing augmenté pour mieux gérer les bigrams rares
+nb = NaiveBayes(
+    featuresCol="features", labelCol="label",
+    modelType="multinomial",
+    smoothing=2.0          # ✅ augmenté de 1.0 → 2.0 (bigrams rares mieux lissés)
+)
+
+classifiers = {
+    "LogisticRegression_Weighted": lr_advanced,
+    "NaiveBayes": nb
+}
+
+evaluator_acc = MulticlassClassificationEvaluator(
+    labelCol="label", predictionCol="prediction_adj", metricName="accuracy")
+evaluator_f1  = MulticlassClassificationEvaluator(
+    labelCol="label", predictionCol="prediction_adj", metricName="f1")
+
+best_model    = None
+best_accuracy = 0.0
+best_f1       = 0.0
+best_macro_f1 = -1.0
+best_bal_acc  = 0.0
+best_name     = ""
+results       = {}
+trained_models = {}
+model_thresholds = {}
+
+print("\n" + "="*70)
+print(f"PHASE D ENTRAINEMENT: MODELES AMELIORES (bigrams + {NUM_FEATURES_TEXT:,} features)")
+print("="*70)
+
+for name, clf in classifiers.items():
+    print(f"\n⏳ Entrainement : {name}")
+
+    if name == "LogisticRegression_Weighted":
+        trained    = clf.fit(train_feat_weighted)
+        val_data   = val_feat_weighted
+        test_data  = test_feat_weighted
+    else:
+        trained    = clf.fit(train_feat)
+        val_data   = val_feat
+        test_data  = test_feat
+
+    trained_models[name] = trained
+
+    val_preds_raw  = trained.transform(val_data)
+    test_preds_raw = trained.transform(test_data)
+
+    optimal_thresholds    = optimize_decision_thresholds(val_preds_raw)
+    model_thresholds[name] = optimal_thresholds
+
+    val_preds  = apply_thresholds_to_predictions(val_preds_raw,  optimal_thresholds)
+    test_preds = apply_thresholds_to_predictions(test_preds_raw, optimal_thresholds)
+
+    val_acc   = evaluator_acc.evaluate(val_preds)
+    test_acc  = evaluator_acc.evaluate(test_preds)
+    test_f1   = evaluator_f1.evaluate(test_preds)
+    val_extra  = compute_multiclass_metrics_from_confusion(val_preds)
+    test_extra = compute_multiclass_metrics_from_confusion(test_preds)
+
+    results[name] = {
+        "val_accuracy":  round(val_acc,  4),
+        "val_macro_f1":  round(val_extra["macro_f1"], 4),
+        "val_bal_acc":   round(val_extra["balanced_accuracy"], 4),
+        "test_accuracy": round(test_acc, 4),
+        "test_f1":       round(test_f1,  4),
+        "test_macro_f1": round(test_extra["macro_f1"], 4),
+        "test_bal_acc":  round(test_extra["balanced_accuracy"], 4)
+    }
+
+    print(f"📊 {name}")
+    print(f"    Val  Accuracy : {val_acc:.4f}  |  Macro-F1 : {val_extra['macro_f1']:.4f}  |  Balanced-Acc : {val_extra['balanced_accuracy']:.4f}")
+    print(f"    Test Accuracy : {test_acc:.4f}  |  Macro-F1 : {test_extra['macro_f1']:.4f}  |  Balanced-Acc : {test_extra['balanced_accuracy']:.4f}")
+
+    if (val_extra["macro_f1"] > best_macro_f1) or (
+        abs(val_extra["macro_f1"] - best_macro_f1) < 1e-12 and val_extra["balanced_accuracy"] > best_bal_acc
+    ):
+        best_accuracy = test_acc
+        best_f1       = test_f1
+        best_macro_f1 = val_extra["macro_f1"]
+        best_bal_acc  = val_extra["balanced_accuracy"]
+        best_model    = trained
+        best_name     = name
+
+print(f"\n{'='*70}")
+print(f"🏆 MEILLEUR MODELE : {best_name}")
+print(f"   Selection (Val Macro-F1) : {best_macro_f1:.4f}  |  Balanced-Acc : {best_bal_acc:.4f}")
+print(f"   Performance (Test)       : Accuracy={best_accuracy:.4f}  |  Macro-F1={results[best_name]['test_macro_f1']:.4f}")
+print("="*70)
+
+
+# ============================================================
+# 10. RAPPORT FINAL
+# ============================================================
+
+from sklearn.metrics import classification_report
+
+best_thresholds = model_thresholds.get(best_name, {0: 1.0, 1: 1.0, 2: 1.0})
+best_test_preds = apply_thresholds_to_predictions(best_model.transform(test_feat), best_thresholds)
+best_test_extra = compute_multiclass_metrics_from_confusion(best_test_preds.select("label", "prediction_adj"))
+
+pdf_preds = best_test_preds.select("label", col("prediction_adj").alias("prediction")).toPandas()
+
+print(f"\n{'='*70}")
+print(f"📊 RAPPORT FINAL - {best_name}")
+print(f"   Accuracy    : {best_accuracy:.4f}")
+print(f"   Macro-F1    : {best_test_extra['macro_f1']:.4f}")
+print(f"   Balanced-Acc: {best_test_extra['balanced_accuracy']:.4f}")
+print(f"{'='*70}")
+
+print("\n📋 METRIQUES PAR CLASSE (Test Set):")
+for cls, metrics in best_test_extra["per_class"].items():
+    label_name = ["NEGATIVE", "NEUTRAL", "POSITIVE"][int(cls)]
+    print(f"   [{label_name:8}] Precision={metrics['precision']:.4f} | Recall={metrics['recall']:.4f} | "
+          f"F1={metrics['f1']:.4f} | Support={metrics['support']}")
+
+print("\n" + "="*70)
+print("CLASSIFICATION REPORT (sklearn):")
+print("="*70)
+print(classification_report(
+    pdf_preds["label"], pdf_preds["prediction"],
+    target_names=['NEGATIVE', 'NEUTRAL', 'POSITIVE']
+))
+
+print("\n" + "="*70)
+print("RESUME COMPARATIF - TOUS LES MODELES")
+print("="*70)
+print(f"{'Modele':<30} {'Val Macro-F1':>15} {'Val Bal-Acc':>15} {'Test Macro-F1':>15}")
+print("-"*70)
+for model_name, res in results.items():
+    marker = " ✅ BEST" if model_name == best_name else ""
+    print(f"{model_name:<30} {res['val_macro_f1']:>15.4f} {res['val_bal_acc']:>15.4f} {res['test_macro_f1']:>15.4f}{marker}")
+print("="*70)
+
+
+# ============================================================
+# 11. SAUVEGARDE MODELE
+# ============================================================
+
+MODELS_ROOT_PATH = "/models/trained_pipelines"
+BEST_MODEL_PATH  = "/models/best_model"
+
+for path in [MODELS_ROOT_PATH, BEST_MODEL_PATH]:
+    if os.path.exists(path):
+        shutil.rmtree(path)
+        print(f"🗑️  Ancien modèle supprimé : {path}")
+
+os.makedirs(MODELS_ROOT_PATH, exist_ok=True)
+
+trained_full_pipelines = {}
+for model_name, clf in classifiers.items():
+    print(f"⏳ Sauvegarde pipeline complet ({model_name})...")
+    full_pipeline_model = PipelineModel(stages=feat_model.stages + [trained_models[model_name]])
+    model_save_path = f"{MODELS_ROOT_PATH}/{model_name}"
+    full_pipeline_model.write().overwrite().save(model_save_path)
+    trained_full_pipelines[model_name] = {"path": model_save_path, "pipeline": full_pipeline_model}
+    print(f"✅ Pipeline sauvegardé : {model_save_path}")
+
+best_full_pipeline_model = trained_full_pipelines[best_name]["pipeline"]
+best_full_pipeline_model.write().overwrite().save(BEST_MODEL_PATH)
+print(f"✅ Meilleur modèle sauvegardé : {BEST_MODEL_PATH}")
+
+
+# ============================================================
+# 12. SAUVEGARDE MONGODB
+# ============================================================
+
+client = MongoClient("mongodb://mongodb:27017/")
+db     = client["amazon_reviews"]
+
+db["model_metrics"].drop()
+db["model_metrics"].insert_many([
+    {
+        "model_name": name, **res,
+        "is_best": name == best_name,
+        "balancing_strategy": BALANCING_STRATEGY,
+        "num_features_text": NUM_FEATURES_TEXT,
+        "num_features_summary": NUM_FEATURES_SUMMARY,
+        "bigrams_enabled": True,
+        "trained_at": datetime.datetime.utcnow().isoformat()
+    }
+    for name, res in results.items()
+])
+print("✅ Métriques sauvegardées dans MongoDB (model_metrics)")
+
+final_preds_full_raw = best_full_pipeline_model.transform(test_df)
+final_preds_full     = apply_thresholds_to_predictions(final_preds_full_raw, best_thresholds)
+
+test_sample = final_preds_full.select(
+    "Id", "ProductId", "UserId", "Score", "Text", "Summary", "Time", "label",
+    col("prediction").alias("prediction_raw"),
+    col("prediction_adj").alias("prediction")
+).limit(10000)
+
+test_pandas = test_sample.toPandas()
+test_pandas["label"]      = test_pandas["label"].astype(int)
+test_pandas["prediction"] = test_pandas["prediction"].astype(int)
+label_map = {0: "NEGATIVE", 1: "NEUTRAL", 2: "POSITIVE"}
+test_pandas["label_str"]      = test_pandas["label"].map(label_map)
+test_pandas["prediction_str"] = test_pandas["prediction"].map(label_map)
+
+db["test_predictions"].drop()
+db["test_predictions"].insert_many(test_pandas.to_dict("records"))
+print(f"✅ {len(test_pandas):,} prédictions sauvegardées dans MongoDB (test_predictions)")
+
+
+def stringify_keys(obj):
+    if isinstance(obj, dict):  return {str(k): stringify_keys(v) for k, v in obj.items()}
+    if isinstance(obj, list):  return [stringify_keys(x) for x in obj]
+    return obj
+
+
+db["best_model_info"].drop()
+db["best_model_info"].insert_one(stringify_keys({
+    "model_name":    best_name,
+    "test_accuracy": best_accuracy,
+    "test_f1":       best_f1,
+    "test_macro_f1": round(best_test_extra["macro_f1"], 4),
+    "test_bal_acc":  round(best_test_extra["balanced_accuracy"], 4),
+    "val_macro_f1":  round(best_macro_f1, 4),
+    "val_bal_acc":   round(best_bal_acc, 4),
+    "balancing_strategy":   BALANCING_STRATEGY,
+    "num_features_text":    NUM_FEATURES_TEXT,
+    "num_features_summary": NUM_FEATURES_SUMMARY,
+    "bigrams_enabled":      True,
+    "decision_thresholds":  best_thresholds,
+    "model_path":           BEST_MODEL_PATH,
+    "available_models":     {n: info["path"] for n, info in trained_full_pipelines.items()},
+    "saved_at":             datetime.datetime.utcnow().isoformat(),
+    "spark_version":        spark.version
+}))
+print("✅ Metadata du meilleur modèle sauvegardée (best_model_info)")
+client.close()
+
+
+# ============================================================
+# 13. FIN
+# ============================================================
+
+train_df.unpersist()
+train_feat.unpersist()
+train_feat_weighted.unpersist()
+spark.stop()
+
+print("\n" + "="*70)
+print("✅ PIPELINE COMPLET TERMINE AVEC SUCCES")
+print("="*70)
+print(f"🏆 Meilleur modèle : {best_name}")
+print(f"   Macro-F1 (test)      : {best_test_extra['macro_f1']:.4f}")
+print(f"   Balanced-Acc (test)  : {best_test_extra['balanced_accuracy']:.4f}")
+print(f"   Accuracy (test)      : {best_accuracy:.4f}")
+print("="*70)
