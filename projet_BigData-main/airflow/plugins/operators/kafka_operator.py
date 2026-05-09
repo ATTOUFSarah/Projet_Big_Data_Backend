@@ -11,7 +11,7 @@ from kafka.errors import TopicAlreadyExistsError
 import json, logging
 
 class KafkaTopicOperator(BaseOperator):
-    """Crée un topic Kafka s'il n'existe pas encore."""
+    """Crée un topic Kafka s'il n'existe pas encore"""
     
     @apply_defaults
     def __init__(
